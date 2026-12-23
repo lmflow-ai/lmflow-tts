@@ -81,7 +81,7 @@ jobs:
           tar -xzf dist/lmflow-tts-*.tar.gz -C "$TMPDIR_SMOKE" --strip-components=1
           mv .cache/sherpa-onnx .cache/sherpa-onnx.hidden
           LMFLOW_KERNEL_PATH="$TMPDIR_SMOKE" .cache/lmflow-sdk/bin/lmflow kernels --contracts | grep -q "TtsSynthesize"
-          LMFLOW_KERNEL_PATH="$TMPDIR_SMOKE" .cache/lmflow-sdk/bin/lmflow run pipelines/streaming_tts_demo.yaml -- output_wav="$TMPDIR_SMOKE/out.wav"
+          LMFLOW_KERNEL_PATH="$TMPDIR_SMOKE" .cache/lmflow-sdk/bin/lmflow run pipelines/streaming_tts_demo.yaml -- text="Hello from LMFlow streaming TTS." output_wav="$TMPDIR_SMOKE/out.wav"
           test -s "$TMPDIR_SMOKE/out.wav"
           mv .cache/sherpa-onnx.hidden .cache/sherpa-onnx
           rm -rf "$TMPDIR_SMOKE"
