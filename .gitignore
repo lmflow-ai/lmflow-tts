@@ -1,0 +1,8 @@
+build/
+dist/
+.cache/
+models/
+*.wav
+*.onnx
+*.bin
+.DS_Store

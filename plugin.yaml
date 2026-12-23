@@ -1,0 +1,26 @@
+name: lmflow-tts
+version: 0.1.0
+plugin_abi_version: 3
+core_abi_version: 6
+description: "Streaming neural & prosodic TTS kernels for LMFlow (Kokoro / Piper VITS / Matcha / Kitten via sherpa-onnx + built-in synth backend)"
+repository: https://github.com/lmflow-ai/lmflow-tts
+license: Apache-2.0
+kernels:
+  - name: TtsSynthesize
+    description: "Streaming text-to-speech synthesis with sentence buffering, low-latency chunk emission, live speed/voice switching, and barge-in interruption"
+    inputs:
+      - name: text
+        type: str
+    outputs:
+      - name: audio
+        type: buffer
+  - name: TextStreamSource
+    description: "Streaming text / simulated LLM token delta source for TTS pipelines and TTFA benchmarks"
+    outputs:
+      - name: text
+        type: str
+  - name: WavAudioSink
+    description: "RIFF/WAVE PCM16/F32 audio file sink for LMFlow F32 audio streams"
+    inputs:
+      - name: audio
+        type: buffer

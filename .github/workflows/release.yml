@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+      lmflow_tag:
+        description: "LMFlow SDK release tag"
+        default: "v0.9.0"
+
+permissions:
+  contents: write
+
+env:
+  SHERPA_ONNX_VERSION: v2.0.4
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            sdk_suffix: linux-x86_64.tar.gz
+            sherpa_asset: sherpa-onnx-v2.0.4-linux-x64-shared.tar.bz2
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            sdk_suffix: linux-aarch64.tar.gz
+            sherpa_asset: sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu.tar.bz2
+          - os: macos-15
+            target: macos-arm64
+            sdk_suffix: macos-arm64.tar.gz
+            sherpa_asset: sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve versions
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          LMFLOW_TAG="${{ inputs.lmflow_tag || 'v0.9.0' }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "lmflow_tag=$LMFLOW_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install patchelf (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+
+      - name: Download LMFlow SDK & sherpa-onnx C-API
+        run: |
+          mkdir -p .cache/lmflow-sdk .cache/sherpa-onnx
+          curl -fSL "https://github.com/lmflow-ai/lmflow/releases/download/${{ steps.ver.outputs.lmflow_tag }}/lmflow-${{ steps.ver.outputs.lmflow_tag }}-${{ matrix.sdk_suffix }}" \
+            | tar -xz -C .cache/lmflow-sdk --strip-components=1
+          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
+            | tar -xj -C .cache/sherpa-onnx --strip-components=1
+
+      - name: Build & Test
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/.cache/lmflow-sdk" \
+            -DSHERPA_ONNX_ROOT="$PWD/.cache/sherpa-onnx"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Package & Smoke-Test Relocatable Plugin Archive
+        run: |
+          python3 scripts/package_plugin.py \
+            --build-dir build \
+            --sherpa-root "$PWD/.cache/sherpa-onnx" \
+            --target "${{ matrix.target }}" \
+            --version "${{ steps.ver.outputs.tag }}" \
+            --out-dir dist
+          TMPDIR_SMOKE=$(mktemp -d)
+          tar -xzf dist/lmflow-tts-*.tar.gz -C "$TMPDIR_SMOKE" --strip-components=1
+          mv .cache/sherpa-onnx .cache/sherpa-onnx.hidden
+          LMFLOW_KERNEL_PATH="$TMPDIR_SMOKE" .cache/lmflow-sdk/bin/lmflow kernels --contracts | grep -q "TtsSynthesize"
+          LMFLOW_KERNEL_PATH="$TMPDIR_SMOKE" .cache/lmflow-sdk/bin/lmflow run pipelines/streaming_tts_demo.yaml -- output_wav="$TMPDIR_SMOKE/out.wav"
+          test -s "$TMPDIR_SMOKE/out.wav"
+          mv .cache/sherpa-onnx.hidden .cache/sherpa-onnx
+          rm -rf "$TMPDIR_SMOKE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt & Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+          gh release create "$TAG" * --title "lmflow-tts $TAG" --generate-notes || \
+            gh release upload "$TAG" * --clobber

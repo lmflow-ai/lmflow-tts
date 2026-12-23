@@ -1,0 +1,30 @@
+# Zero-dependency streaming TTS demo using LMFlow built-in synth backend.
+# Run:
+#   lmflow run pipelines/streaming_tts_demo.yaml -- output_wav=/tmp/demo.wav 'text=Hello LMFlow!'
+nodes:
+  - name: text_source
+    kernel: TextStreamSource
+    output_ports: [tokens]
+    options:
+      text: "${text}"
+      words_per_token: 2
+      ts_step_us: 20000
+
+  - name: tts
+    kernel: TtsSynthesize
+    input_ports: [tokens]
+    output_ports: [audio]
+    options:
+      backend: auto
+      sample_rate: 24000
+      speaker_id: 0
+      speed: 1.0
+      chunk_ms: 40
+      sentence_buffering: true
+
+  - name: wav_sink
+    kernel: WavAudioSink
+    input_ports: [audio]
+    options:
+      output_path: "${output_wav}"
+      format: pcm16

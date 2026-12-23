@@ -1,0 +1,31 @@
+# Neural Piper / VITS ONNX TTS pipeline (via sherpa-onnx C API).
+# Run:
+#   lmflow run pipelines/piper_vits_tts.yaml -- model_dir=./models/vits-piper-en_US-lessac-medium model_file=en_US-lessac-medium.onnx output_wav=/tmp/piper.wav 'text=Hello from Piper!'
+nodes:
+  - name: text_source
+    kernel: TextStreamSource
+    output_ports: [tokens]
+    options:
+      text: "${text}"
+      words_per_token: 2
+
+  - name: tts
+    kernel: TtsSynthesize
+    input_ports: [tokens]
+    output_ports: [audio]
+    options:
+      backend: sherpa_onnx
+      vits_model: "${model_dir}/${model_file}"
+      vits_tokens: "${model_dir}/tokens.txt"
+      vits_data_dir: "${model_dir}/espeak-ng-data"
+      speaker_id: 0
+      speed: 1.0
+      chunk_ms: 40
+      num_threads: 4
+
+  - name: wav_sink
+    kernel: WavAudioSink
+    input_ports: [audio]
+    options:
+      output_path: "${output_wav}"
+      format: pcm16
