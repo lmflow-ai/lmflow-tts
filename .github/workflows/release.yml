@@ -53,16 +53,36 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y patchelf
 
-      - name: Download LMFlow SDK & sherpa-onnx C-API
+      - name: Cache prebuilt LMFlow SDK
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.target }}-${{ steps.ver.outputs.lmflow_tag }}
+
+      - name: Download LMFlow SDK
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
         run: |
-          mkdir -p .cache/lmflow-sdk .cache/sherpa-onnx
-          curl -fSL "https://github.com/lmflow-ai/lmflow/releases/download/${{ steps.ver.outputs.lmflow_tag }}/lmflow-${{ steps.ver.outputs.lmflow_tag }}-${{ matrix.sdk_suffix }}" \
+          mkdir -p .cache/lmflow-sdk
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/lmflow-ai/lmflow/releases/download/${{ steps.ver.outputs.lmflow_tag }}/lmflow-${{ steps.ver.outputs.lmflow_tag }}-${{ matrix.sdk_suffix }}" \
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
-          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
+
+      - name: Cache sherpa-onnx C-API (${{ env.SHERPA_ONNX_VERSION }})
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: .cache/sherpa-onnx
+          key: sherpa-onnx-${{ matrix.target }}-${{ env.SHERPA_ONNX_VERSION }}
+
+      - name: Download sherpa-onnx C-API
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/sherpa-onnx
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
             | tar -xj -C .cache/sherpa-onnx --strip-components=1
           if [ ! -f .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h ]; then
             mkdir -p .cache/sherpa-onnx/include/sherpa-onnx/c-api
-            curl -fSL "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_ONNX_VERSION}/sherpa-onnx/c-api/c-api.h" \
+            curl -fSL --retry 5 --retry-delay 3 "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_ONNX_VERSION}/sherpa-onnx/c-api/c-api.h" \
               -o .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
           fi
 

@@ -28,12 +28,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download LMFlow SDK & sherpa-onnx C-API
+      - name: Cache prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.target }}-${{ env.LMFLOW_TAG }}
+
+      - name: Download LMFlow SDK
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
         run: |
-          mkdir -p .cache/lmflow-sdk .cache/sherpa-onnx
-          curl -fSL "https://github.com/lmflow-ai/lmflow/releases/download/${LMFLOW_TAG}/${{ matrix.sdk_asset }}" \
+          mkdir -p .cache/lmflow-sdk
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/lmflow-ai/lmflow/releases/download/${LMFLOW_TAG}/${{ matrix.sdk_asset }}" \
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
-          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
+
+      - name: Cache sherpa-onnx C-API (${{ env.SHERPA_ONNX_VERSION }})
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: .cache/sherpa-onnx
+          key: sherpa-onnx-${{ matrix.target }}-${{ env.SHERPA_ONNX_VERSION }}
+
+      - name: Download sherpa-onnx C-API
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/sherpa-onnx
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
             | tar -xj -C .cache/sherpa-onnx --strip-components=1
 
       - name: Configure & Build
