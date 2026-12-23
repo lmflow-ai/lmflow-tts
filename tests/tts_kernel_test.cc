@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -25,7 +26,8 @@ namespace {
   } while (0)
 
 void TestStreamingGraphAndWavOutput() {
-  const std::string wav_path = "/tmp/lmflow_tts_test_out.wav";
+  const std::string wav_path =
+      (std::filesystem::temp_directory_path() / "lmflow_tts_test_out.wav").generic_string();
   std::remove(wav_path.c_str());
 
   const std::string yaml = R"(

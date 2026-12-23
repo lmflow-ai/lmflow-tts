@@ -37,7 +37,7 @@ def main() -> int:
                 "run",
                 pipeline_yaml,
                 "--",
-                f"output_wav={out_wav}",
+                f"output_wav={out_wav.as_posix()}",
                 "text=Hello LMFlow! Streaming TTS works smoothly.",
             ],
             check=True,

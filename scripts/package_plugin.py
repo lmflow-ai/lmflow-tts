@@ -132,10 +132,14 @@ def main() -> int:
     deps_dir = stage / ("deps" if target_os != "windows" else ".")
     bundled_deps: list[str] = []
     if args.sherpa_root:
-        sherpa_lib = Path(args.sherpa_root) / ("bin" if target_os == "windows" else "lib")
-        if not sherpa_lib.is_dir():
-            sherpa_lib = Path(args.sherpa_root) / "lib"
-        bundled_deps = stage_sherpa_deps(sherpa_lib, deps_dir, target_os)
+        root = Path(args.sherpa_root)
+        if target_os == "windows":
+            for cand in (root / "lib", root / "bin"):
+                for dep in stage_sherpa_deps(cand, deps_dir, target_os):
+                    if dep not in bundled_deps:
+                        bundled_deps.append(dep)
+        else:
+            bundled_deps = stage_sherpa_deps(root / "lib", deps_dir, target_os)
 
     fix_rpath(plugin_dst, deps_dir, target_os)
 
@@ -160,7 +164,7 @@ def main() -> int:
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
             for p in sorted(stage.rglob("*")):
                 if p.is_file():
-                    zf.write(p, p.relative_to(out_dir))
+                    zf.write(p, p.relative_to(out_dir).as_posix())
     else:
         archive = out_dir / f"{pkg_stem}.tar.gz"
         with tarfile.open(archive, "w:gz") as tf:
