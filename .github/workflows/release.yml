@@ -60,6 +60,11 @@ jobs:
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
           curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
             | tar -xj -C .cache/sherpa-onnx --strip-components=1
+          if [ ! -f .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h ]; then
+            mkdir -p .cache/sherpa-onnx/include/sherpa-onnx/c-api
+            curl -fSL "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_ONNX_VERSION}/sherpa-onnx/c-api/c-api.h" \
+              -o .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
+          fi
 
       - name: Build & Test
         run: |
