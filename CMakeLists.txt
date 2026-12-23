@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.18)
 if(POLICY CMP0144)
   cmake_policy(SET CMP0144 NEW)
 endif()
-project(lmflow_tts VERSION 0.1.0 LANGUAGES CXX)
+project(lmflow_tts VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

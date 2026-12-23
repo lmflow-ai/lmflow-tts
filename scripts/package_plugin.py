@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Package lmflow-tts plugin shared library + bundled sherpa-onnx/ORT runtime deps."""
+"""Package lmflow-tts plugin shared library + bundled sherpa-onnx/ORT runtime deps + plugin.json."""
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -17,25 +18,33 @@ def copy_with_symlinks(src: Path, dst: Path) -> None:
         os.symlink(target, dst)
     else:
         shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
 
 
-def stage_sherpa_deps(sherpa_lib_dir: Path, deps_dir: Path, target_os: str) -> None:
+def stage_sherpa_deps(sherpa_lib_dir: Path, deps_dir: Path, target_os: str) -> list[str]:
+    bundled: list[str] = []
     if not sherpa_lib_dir.is_dir():
-        return
+        return bundled
     deps_dir.mkdir(parents=True, exist_ok=True)
     for item in sorted(sherpa_lib_dir.iterdir()):
         name = item.name
         if "cxx-api" in name:
             continue
+        matched = False
         if target_os == "linux":
-            if ".so" in name and (name.startswith("libsherpa-onnx") or name.startswith("libonnxruntime")):
-                copy_with_symlinks(item, deps_dir / name)
+            matched = ".so" in name and (
+                name.startswith("libsherpa-onnx") or name.startswith("libonnxruntime")
+            )
         elif target_os == "macos":
-            if name.endswith(".dylib") and (name.startswith("libsherpa-onnx") or name.startswith("libonnxruntime")):
-                copy_with_symlinks(item, deps_dir / name)
+            matched = name.endswith(".dylib") and (
+                name.startswith("libsherpa-onnx") or name.startswith("libonnxruntime")
+            )
         elif target_os == "windows":
-            if name.lower().endswith(".dll"):
-                copy_with_symlinks(item, deps_dir / name)
+            matched = name.lower().endswith(".dll")
+        if matched:
+            copy_with_symlinks(item, deps_dir / name)
+            bundled.append(name)
+    return bundled
 
 
 def fix_rpath(plugin_path: Path, deps_dir: Path, target_os: str) -> None:
@@ -62,6 +71,11 @@ def fix_rpath(plugin_path: Path, deps_dir: Path, target_os: str) -> None:
             ["install_name_tool", "-add_rpath", "@loader_path", str(plugin_path)],
             check=False,
         )
+        subprocess.run(["codesign", "--force", "--sign", "-", str(plugin_path)], check=False)
+        if deps_dir.is_dir():
+            for dep in deps_dir.iterdir():
+                if not dep.is_symlink() and dep.name.endswith(".dylib"):
+                    subprocess.run(["codesign", "--force", "--sign", "-", str(dep)], check=False)
 
 
 def main() -> int:
@@ -99,7 +113,9 @@ def main() -> int:
     if plugin_src is None:
         raise FileNotFoundError(f"Could not locate {plugin_name} in {build_dir}")
 
-    pkg_stem = f"lmflow-tts-{args.version}-{args.target}"
+    tag = args.version if args.version.startswith("v") else f"v{args.version}"
+    semver = tag.lstrip("v")
+    pkg_stem = f"lmflow-tts-{tag}-{args.target}"
     stage = out_dir / pkg_stem
     if stage.exists():
         shutil.rmtree(stage)
@@ -107,19 +123,37 @@ def main() -> int:
 
     plugin_dst = stage / plugin_src.name
     shutil.copy2(plugin_src, plugin_dst)
+    os.chmod(plugin_dst, 0o755)
     shutil.copy2(repo_root / "plugin.yaml", stage / "plugin.yaml")
     shutil.copy2(repo_root / "README.md", stage / "README.md")
     shutil.copy2(repo_root / "LICENSE", stage / "LICENSE")
     shutil.copytree(repo_root / "pipelines", stage / "pipelines")
 
     deps_dir = stage / ("deps" if target_os != "windows" else ".")
+    bundled_deps: list[str] = []
     if args.sherpa_root:
         sherpa_lib = Path(args.sherpa_root) / ("bin" if target_os == "windows" else "lib")
         if not sherpa_lib.is_dir():
             sherpa_lib = Path(args.sherpa_root) / "lib"
-        stage_sherpa_deps(sherpa_lib, deps_dir, target_os)
+        bundled_deps = stage_sherpa_deps(sherpa_lib, deps_dir, target_os)
 
     fix_rpath(plugin_dst, deps_dir, target_os)
+
+    meta = {
+        "schema_version": 1,
+        "name": "lmflow-tts",
+        "version": semver,
+        "tag": tag,
+        "repo": "lmflow-ai/lmflow-tts",
+        "target": args.target,
+        "kind": "shared_plugin",
+        "entrypoint": plugin_dst.name,
+        "core_abi": 6,
+        "plugin_abi": 3,
+        "kernels": ["TtsSynthesize", "TextStreamSource", "WavAudioSink"],
+        "bundled_deps": bundled_deps,
+    }
+    (stage / "plugin.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     if target_os == "windows":
         archive = out_dir / f"{pkg_stem}.zip"
@@ -133,7 +167,7 @@ def main() -> int:
             tf.add(stage, arcname=pkg_stem)
 
     shutil.rmtree(stage)
-    print(f"Packaged: {archive}")
+    print(f"Packaged: {archive} (bundled_deps={bundled_deps})")
     return 0
 
 
