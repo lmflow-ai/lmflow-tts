@@ -19,10 +19,6 @@ jobs:
             target: linux-x86_64
             sdk_asset: lmflow-v0.9.0-linux-x86_64.tar.gz
             sherpa_asset: sherpa-onnx-v2.0.4-linux-x64-shared.tar.bz2
-          - os: macos-15
-            target: macos-arm64
-            sdk_asset: lmflow-v0.9.0-macos-arm64.tar.gz
-            sherpa_asset: sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2
 
     runs-on: ${{ matrix.os }}
     steps:
