@@ -1,0 +1,88 @@
+name: macos-ci
+
+# Apple checks are isolated from PR CI to avoid shared-runner capacity stalls.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '47 20 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LMFLOW_TAG: v0.9.0
+  SHERPA_ONNX_VERSION: v2.0.4
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: macos-arm64
+            sdk_asset: lmflow-v0.9.0-macos-arm64.tar.gz
+            sherpa_asset: sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.target }}-${{ env.LMFLOW_TAG }}
+
+      - name: Download LMFlow SDK
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/lmflow-sdk
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/lmflow-ai/lmflow/releases/download/${LMFLOW_TAG}/${{ matrix.sdk_asset }}" \
+            | tar -xz -C .cache/lmflow-sdk --strip-components=1
+
+      - name: Cache sherpa-onnx C-API (${{ env.SHERPA_ONNX_VERSION }})
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: .cache/sherpa-onnx
+          key: sherpa-onnx-${{ matrix.target }}-${{ env.SHERPA_ONNX_VERSION }}
+
+      - name: Download sherpa-onnx C-API
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/sherpa-onnx
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
+            | tar -xj -C .cache/sherpa-onnx --strip-components=1
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/.cache/lmflow-sdk" \
+            -DSHERPA_ONNX_ROOT="$PWD/.cache/sherpa-onnx"
+          cmake --build build --parallel
+
+      - name: Verify sealed Plugin ABI v3 exports
+        run: |
+          if [[ "${{ matrix.target }}" == linux-* ]]; then
+            EXPORTS=$(nm -D --defined-only build/liblmflow_tts.so | awk '$2 ~ /^[TDBGRW]$/ {print $3}' | sort)
+            echo "$EXPORTS"
+            COUNT=$(echo "$EXPORTS" | wc -l)
+            test "$COUNT" -eq 3
+          else
+            EXPORTS=$(nm -gU build/liblmflow_tts.dylib | awk '$2 == "T" {print $3}' | sort)
+            echo "$EXPORTS"
+            COUNT=$(echo "$EXPORTS" | wc -l)
+            test "$COUNT" -eq 3
+          fi
+
+      - name: Run C++ & CLI Tests
+        run: ctest --test-dir build --output-on-failure
