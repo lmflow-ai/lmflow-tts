@@ -4,25 +4,48 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      lmflow_tag:
+        description: "LMFlow release tag to download the prebuilt SDK from"
+        required: false
+        default: "v0.10.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  LMFLOW_TAG: v0.9.0
+  LMFLOW_REPO: lmflow-ai/lmflow
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.10.0' }}
   SHERPA_ONNX_VERSION: v2.0.4
+  CI_PACKAGE_TAG: v0.0.0-ci
 
 jobs:
   build-and-test:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - name: linux-x86_64 (LMFlow SDK + sherpa-onnx)
+            os: ubuntu-24.04
             target: linux-x86_64
-            sdk_asset: lmflow-v0.9.0-linux-x86_64.tar.gz
             sherpa_asset: sherpa-onnx-v2.0.4-linux-x64-shared.tar.bz2
+          - name: linux-aarch64 (LMFlow SDK + sherpa-onnx)
+            os: ubuntu-24.04-arm
+            target: linux-aarch64
+            sherpa_asset: sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu-lib.tar.bz2
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install patchelf (Linux)
+        run: sudo apt-get update && sudo apt-get install -y patchelf
 
       - name: Cache prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
         id: cache-lmflow-sdk
@@ -34,9 +57,11 @@ jobs:
       - name: Download LMFlow SDK
         if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p .cache/lmflow-sdk
-          curl -fSL --retry 5 --retry-delay 3 "https://github.com/lmflow-ai/lmflow/releases/download/${LMFLOW_TAG}/${{ matrix.sdk_asset }}" \
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/lmflow-${LMFLOW_TAG}-${{ matrix.target }}.tar.gz" \
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
+          .cache/lmflow-sdk/bin/lmflow --version
 
       - name: Cache sherpa-onnx C-API (${{ env.SHERPA_ONNX_VERSION }})
         id: cache-sherpa
@@ -48,12 +73,19 @@ jobs:
       - name: Download sherpa-onnx C-API
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p .cache/sherpa-onnx
           curl -fSL --retry 5 --retry-delay 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
             | tar -xj -C .cache/sherpa-onnx --strip-components=1
+          if [ ! -f .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h ]; then
+            mkdir -p .cache/sherpa-onnx/include/sherpa-onnx/c-api
+            curl -fSL --retry 5 --retry-delay 3 "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_ONNX_VERSION}/sherpa-onnx/c-api/c-api.h" \
+              -o .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
+          fi
 
       - name: Configure & Build
         run: |
+          set -euo pipefail
           cmake -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/.cache/lmflow-sdk" \
             -DSHERPA_ONNX_ROOT="$PWD/.cache/sherpa-onnx"
@@ -61,17 +93,167 @@ jobs:
 
       - name: Verify sealed Plugin ABI v3 exports
         run: |
-          if [[ "${{ matrix.target }}" == linux-* ]]; then
-            EXPORTS=$(nm -D --defined-only build/liblmflow_tts.so | awk '$2 ~ /^[TDBGRW]$/ {print $3}' | sort)
-            echo "$EXPORTS"
-            COUNT=$(echo "$EXPORTS" | wc -l)
-            test "$COUNT" -eq 3
-          else
-            EXPORTS=$(nm -gU build/liblmflow_tts.dylib | awk '$2 == "T" {print $3}' | sort)
-            echo "$EXPORTS"
-            COUNT=$(echo "$EXPORTS" | wc -l)
-            test "$COUNT" -eq 3
-          fi
+          set -euo pipefail
+          EXPORTS=$(nm -D --defined-only build/liblmflow_tts.so | awk '$2 ~ /^[TDBGRW]$/ {print $3}' | sort)
+          echo "$EXPORTS"
+          COUNT=$(echo "$EXPORTS" | wc -l)
+          test "$COUNT" -eq 3
 
       - name: Run C++ & CLI Tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Package & Smoke-Test Relocatable Plugin Archive
+        run: |
+          set -euo pipefail
+          TMPDIR_SMOKE=$(mktemp -d)
+          trap 'if [ -d .cache/sherpa-onnx.hidden ]; then mv .cache/sherpa-onnx.hidden .cache/sherpa-onnx; fi; rm -rf "$TMPDIR_SMOKE"' EXIT
+          python3 scripts/package_plugin.py \
+            --build-dir build \
+            --sherpa-root "$PWD/.cache/sherpa-onnx" \
+            --target "${{ matrix.target }}" \
+            --version "${CI_PACKAGE_TAG}" \
+            --out-dir dist
+          mv .cache/sherpa-onnx .cache/sherpa-onnx.hidden
+          rm -rf build
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow plugin install dist/lmflow-tts-*.tar.gz
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow plugin verify lmflow-tts
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow kernels --contracts | grep -q "TtsSynthesize"
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow run pipelines/streaming_tts_demo.yaml -- text="Hello from LMFlow streaming TTS." output_wav="$TMPDIR_SMOKE/out.wav"
+          test -s "$TMPDIR_SMOKE/out.wav"
+
+  build-windows-x86_64:
+    name: windows-x86_64 (LMFlow SDK + sherpa-onnx)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache LMFlow Windows SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-windows-x86_64-${{ env.LMFLOW_TAG }}
+
+      - name: Acquire LMFlow Windows SDK (${{ env.LMFLOW_TAG }})
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          SDK_REPO: ${{ env.LMFLOW_REPO }}
+          SDK_TAG: ${{ env.LMFLOW_TAG }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path .cache/lmflow-sdk | Out-Null
+          $asset = "lmflow-$env:SDK_TAG-windows-x86_64.zip"
+          $url = "https://github.com/$env:SDK_REPO/releases/download/$env:SDK_TAG/$asset"
+          Write-Host "Checking prebuilt Windows SDK at $url ..."
+          $PSNativeCommandUseErrorActionPreference = $false
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o .cache/lmflow-sdk.zip $url 2>$null
+          if ($LASTEXITCODE -eq 0 -and (Test-Path .cache/lmflow-sdk.zip)) {
+            $PSNativeCommandUseErrorActionPreference = $true
+            Expand-Archive -Path .cache/lmflow-sdk.zip -DestinationPath .cache/lmflow-sdk-extract -Force
+            $top = Get-ChildItem .cache/lmflow-sdk-extract -Directory | Select-Object -First 1
+            if ($top) {
+              Copy-Item -Path "$($top.FullName)\*" -Destination .cache/lmflow-sdk -Recurse -Force
+            } else {
+              Copy-Item -Path ".cache/lmflow-sdk-extract\*" -Destination .cache/lmflow-sdk -Recurse -Force
+            }
+            Remove-Item -Recurse -Force .cache/lmflow-sdk.zip, .cache/lmflow-sdk-extract
+          } else {
+            Write-Host "Prebuilt Windows SDK not yet published for $env:SDK_TAG; building from tag source..."
+            Remove-Item -Force -ErrorAction SilentlyContinue .cache/lmflow-sdk.zip
+            $PSNativeCommandUseErrorActionPreference = $true
+            git clone --depth 1 --branch $env:SDK_TAG "https://github.com/$env:SDK_REPO.git" .cache/lmflow-src
+            cmake -S .cache/lmflow-src -B .cache/lmflow-build -A x64 `
+              -DLMFLOW_BUILD_TESTS=OFF `
+              -DLMFLOW_BUILD_CLI=ON `
+              -DLMFLOW_BUILD_FFMPEG_PLUGINS=OFF `
+              -DLMFLOW_BUILD_SHARED_LIBS=ON
+            cmake --build .cache/lmflow-build --config Release --parallel
+            cmake --install .cache/lmflow-build --config Release --prefix "$PWD\.cache\lmflow-sdk"
+            Remove-Item -Recurse -Force .cache/lmflow-src, .cache/lmflow-build
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .cache/lmflow-sdk/bin/lmflow.exe --version
+
+      - name: Cache sherpa-onnx C-API (${{ env.SHERPA_ONNX_VERSION }})
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: .cache/sherpa-onnx
+          key: sherpa-onnx-windows-x86_64-${{ env.SHERPA_ONNX_VERSION }}
+
+      - name: Download sherpa-onnx C-API (Windows x64)
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path .cache/sherpa-onnx/include/sherpa-onnx/c-api | Out-Null
+          curl.exe -fsSL --retry 5 --retry-delay 3 `
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/${env:SHERPA_ONNX_VERSION}/sherpa-onnx-${env:SHERPA_ONNX_VERSION}-win-x64-shared-MD-Release-lib.tar.bz2" `
+            -o .cache/sherpa.tar.bz2
+          python -c "import tarfile, pathlib, shutil; tf=tarfile.open('.cache/sherpa.tar.bz2','r:bz2'); tf.extractall('.cache/sherpa-extract'); tf.close(); top=next(pathlib.Path('.cache/sherpa-extract').iterdir()); shutil.copytree(top, '.cache/sherpa-onnx', dirs_exist_ok=True); shutil.rmtree('.cache/sherpa-extract')"
+          Remove-Item -Force .cache/sherpa.tar.bz2
+          curl.exe -fsSL --retry 5 --retry-delay 3 `
+            "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${env:SHERPA_ONNX_VERSION}/sherpa-onnx/c-api/c-api.h" `
+            -o .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
+
+      - name: Build & Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pyExe = (Get-Command python).Source
+          cmake -S . -B build -A x64 `
+            -DCMAKE_PREFIX_PATH="$PWD\.cache\lmflow-sdk" `
+            -DSHERPA_ONNX_ROOT="$PWD\.cache\sherpa-onnx" `
+            -DPython3_EXECUTABLE="$pyExe"
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package & Smoke-Test Relocatable Plugin Archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/package_plugin.py `
+            --build-dir build `
+            --sherpa-root "$PWD\.cache\sherpa-onnx" `
+            --target windows-x86_64 `
+            --version "$env:CI_PACKAGE_TAG" `
+            --out-dir dist
+          $archive = (Get-ChildItem dist/lmflow-tts-*.zip | Select-Object -First 1).FullName
+          $tmpSmoke = Join-Path $env:RUNNER_TEMP "lmflow-tts-smoke"
+          if (Test-Path $tmpSmoke) { Remove-Item -Recurse -Force $tmpSmoke }
+          New-Item -ItemType Directory -Force -Path $tmpSmoke | Out-Null
+          try {
+            Move-Item .cache/sherpa-onnx .cache/sherpa-onnx.hidden
+            Remove-Item -Recurse -Force build
+            $env:LMFLOW_PLUGIN_HOME = "$tmpSmoke\plugins"
+            & .cache\lmflow-sdk\bin\lmflow.exe plugin install "$archive"
+            & .cache\lmflow-sdk\bin\lmflow.exe plugin verify lmflow-tts
+            $contracts = (& .cache\lmflow-sdk\bin\lmflow.exe kernels --contracts) | Out-String
+            if ($contracts -notmatch "TtsSynthesize") {
+              throw "TtsSynthesize missing from lmflow kernels --contracts: $contracts"
+            }
+            $outWav = ("$tmpSmoke\out.wav").Replace('\', '/')
+            & .cache\lmflow-sdk\bin\lmflow.exe run pipelines/streaming_tts_demo.yaml -- "text=Hello from LMFlow streaming TTS." "output_wav=$outWav"
+            if (-not (Test-Path "$tmpSmoke\out.wav") -or (Get-Item "$tmpSmoke\out.wav").Length -lt 4400) {
+              throw "Smoke WAV missing or too small"
+            }
+          } finally {
+            if (Test-Path .cache/sherpa-onnx.hidden) {
+              Move-Item .cache/sherpa-onnx.hidden .cache/sherpa-onnx
+            }
+            if (Test-Path $tmpSmoke) {
+              Remove-Item -Recurse -Force $tmpSmoke
+            }
+          }
