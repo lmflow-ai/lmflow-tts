@@ -7,7 +7,12 @@ on:
     branches: [main]
   schedule:
     - cron: '47 20 * * *'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      lmflow_tag:
+        description: "LMFlow release tag to download the prebuilt SDK from"
+        required: false
+        default: "v0.10.0"
 
 permissions:
   contents: read
@@ -17,18 +22,21 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LMFLOW_TAG: v0.9.0
+  LMFLOW_REPO: lmflow-ai/lmflow
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.10.0' }}
   SHERPA_ONNX_VERSION: v2.0.4
+  CI_PACKAGE_TAG: v0.0.0-ci
 
 jobs:
   build-and-test:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - name: macos-arm64 (LMFlow SDK + sherpa-onnx)
+            os: macos-15
             target: macos-arm64
-            sdk_asset: lmflow-v0.9.0-macos-arm64.tar.gz
             sherpa_asset: sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2
 
     runs-on: ${{ matrix.os }}
@@ -45,9 +53,11 @@ jobs:
       - name: Download LMFlow SDK
         if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p .cache/lmflow-sdk
-          curl -fSL --retry 5 --retry-delay 3 "https://github.com/lmflow-ai/lmflow/releases/download/${LMFLOW_TAG}/${{ matrix.sdk_asset }}" \
+          curl -fSL --retry 5 --retry-delay 3 "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/lmflow-${LMFLOW_TAG}-${{ matrix.target }}.tar.gz" \
             | tar -xz -C .cache/lmflow-sdk --strip-components=1
+          .cache/lmflow-sdk/bin/lmflow --version
 
       - name: Cache sherpa-onnx C-API (${{ env.SHERPA_ONNX_VERSION }})
         id: cache-sherpa
@@ -59,12 +69,19 @@ jobs:
       - name: Download sherpa-onnx C-API
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p .cache/sherpa-onnx
           curl -fSL --retry 5 --retry-delay 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_ONNX_VERSION}/${{ matrix.sherpa_asset }}" \
             | tar -xj -C .cache/sherpa-onnx --strip-components=1
+          if [ ! -f .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h ]; then
+            mkdir -p .cache/sherpa-onnx/include/sherpa-onnx/c-api
+            curl -fSL --retry 5 --retry-delay 3 "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/${SHERPA_ONNX_VERSION}/sherpa-onnx/c-api/c-api.h" \
+              -o .cache/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
+          fi
 
       - name: Configure & Build
         run: |
+          set -euo pipefail
           cmake -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/.cache/lmflow-sdk" \
             -DSHERPA_ONNX_ROOT="$PWD/.cache/sherpa-onnx"
@@ -72,17 +89,30 @@ jobs:
 
       - name: Verify sealed Plugin ABI v3 exports
         run: |
-          if [[ "${{ matrix.target }}" == linux-* ]]; then
-            EXPORTS=$(nm -D --defined-only build/liblmflow_tts.so | awk '$2 ~ /^[TDBGRW]$/ {print $3}' | sort)
-            echo "$EXPORTS"
-            COUNT=$(echo "$EXPORTS" | wc -l)
-            test "$COUNT" -eq 3
-          else
-            EXPORTS=$(nm -gU build/liblmflow_tts.dylib | awk '$2 == "T" {print $3}' | sort)
-            echo "$EXPORTS"
-            COUNT=$(echo "$EXPORTS" | wc -l)
-            test "$COUNT" -eq 3
-          fi
+          set -euo pipefail
+          EXPORTS=$(nm -gU build/liblmflow_tts.dylib | awk '$2 == "T" {print $3}' | sort)
+          echo "$EXPORTS"
+          COUNT=$(echo "$EXPORTS" | wc -l)
+          test "$COUNT" -eq 3
 
       - name: Run C++ & CLI Tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Package & Smoke-Test Relocatable Plugin Archive
+        run: |
+          set -euo pipefail
+          TMPDIR_SMOKE=$(mktemp -d)
+          trap 'if [ -d .cache/sherpa-onnx.hidden ]; then mv .cache/sherpa-onnx.hidden .cache/sherpa-onnx; fi; rm -rf "$TMPDIR_SMOKE"' EXIT
+          python3 scripts/package_plugin.py \
+            --build-dir build \
+            --sherpa-root "$PWD/.cache/sherpa-onnx" \
+            --target "${{ matrix.target }}" \
+            --version "${CI_PACKAGE_TAG}" \
+            --out-dir dist
+          mv .cache/sherpa-onnx .cache/sherpa-onnx.hidden
+          rm -rf build
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow plugin install dist/lmflow-tts-*.tar.gz
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow plugin verify lmflow-tts
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow kernels --contracts | grep -q "TtsSynthesize"
+          LMFLOW_PLUGIN_HOME="$TMPDIR_SMOKE/plugins" .cache/lmflow-sdk/bin/lmflow run pipelines/streaming_tts_demo.yaml -- text="Hello from LMFlow streaming TTS." output_wav="$TMPDIR_SMOKE/out.wav"
+          test -s "$TMPDIR_SMOKE/out.wav"
